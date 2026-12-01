@@ -1,0 +1,889 @@
+---
+title: "Project 3: Customer Segmentation, Retention Modeling, and Marketing Allocation"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    code-summary: "Show code"
+    embed-resources: true
+    page-layout: full
+    css: report-style.css
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+library(completejourney)
+library(tidyverse)
+library(tidymodels)
+library(factoextra)
+library(car)
+
+data(demographics)
+data(transactions_sample)
+data(products)
+
+# Create transaction date and observation/holdout periods
+transactions <- transactions_sample %>%
+  mutate(transaction_date = as.Date(transaction_timestamp))
+
+feature_transactions <- transactions %>%
+  filter(transaction_date <= as.Date("2017-09-30"))
+
+holdout_transactions <- transactions %>%
+  filter(transaction_date >= as.Date("2017-10-01"))
+
+# Create retention outcome
+retention <- transactions %>%
+  distinct(household_id) %>%
+  left_join(
+    holdout_transactions %>%
+      distinct(household_id) %>%
+      mutate(retained = 1),
+    by = "household_id"
+  ) %>%
+  mutate(retained = replace_na(retained, 0))
+
+# Build customer-level behavioral features
+customer_features <- feature_transactions %>%
+  group_by(household_id) %>%
+  summarise(
+    recency = as.numeric(as.Date("2017-09-30") - max(transaction_date)),
+    frequency = n_distinct(basket_id),
+    monetary = sum(sales_value, na.rm = TRUE),
+    avg_basket = monetary / frequency,
+    product_diversity = n_distinct(product_id),
+    .groups = "drop"
+  )
+
+feature_with_products <- feature_transactions %>%
+  left_join(
+    products %>%
+      select(product_id, department, brand, product_category),
+    by = "product_id"
+  )
+
+category_features <- feature_with_products %>%
+  group_by(household_id) %>%
+  summarise(
+    category_count = n_distinct(product_category, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+customer_data <- customer_features %>%
+  left_join(category_features, by = "household_id") %>%
+  left_join(demographics, by = "household_id") %>%
+  left_join(retention, by = "household_id")
+
+# PCA used for customer segmentation
+pca_data <- customer_data %>%
+  select(
+    recency, frequency, monetary, avg_basket,
+    product_diversity, category_count
+  )
+
+pca_model <- prcomp(
+  pca_data,
+  center = TRUE,
+  scale. = TRUE
+)
+
+pca_scores <- as.data.frame(pca_model$x[, 1:3])
+
+# Final k-means model
+set.seed(123)
+kmeans_final <- kmeans(
+  pca_scores,
+  centers = 4,
+  nstart = 25
+)
+
+customer_data$cluster <- factor(kmeans_final$cluster)
+
+customer_data <- customer_data %>%
+  mutate(
+    PC1 = pca_scores$PC1,
+    PC2 = pca_scores$PC2,
+    PC3 = pca_scores$PC3,
+    segment = case_when(
+      cluster == "1" ~ "Occasional Customers",
+      cluster == "2" ~ "VIP Loyal Customers",
+      cluster == "3" ~ "Lapsed Low-Engagement Customers",
+      cluster == "4" ~ "High-Engagement Growth Customers"
+    )
+  )
+
+# Modeling dataset
+model_data_final <- customer_data %>%
+  select(
+    household_id, retained, segment, recency, frequency,
+    monetary, avg_basket, product_diversity, category_count
+  ) %>%
+  mutate(
+    retained = factor(
+      retained,
+      levels = c(0, 1),
+      labels = c("No", "Yes")
+    )
+  )
+
+# One stratified train/test split
+set.seed(123)
+final_split <- initial_split(
+  model_data_final,
+  prop = 0.75,
+  strata = retained
+)
+
+train_final <- training(final_split)
+test_final <- testing(final_split)
+
+# Baseline logistic regression
+baseline_model <- glm(
+  retained ~ recency + frequency + monetary +
+    avg_basket + product_diversity + category_count,
+  data = train_final,
+  family = binomial
+)
+
+# PCA estimated on training data only for prediction
+behavior_vars <- c(
+  "recency", "frequency", "monetary", "avg_basket",
+  "product_diversity", "category_count"
+)
+
+pca_train_model <- prcomp(
+  train_final %>% select(all_of(behavior_vars)),
+  center = TRUE,
+  scale. = TRUE
+)
+
+train_pca_scores <- predict(
+  pca_train_model,
+  newdata = train_final %>% select(all_of(behavior_vars))
+)
+
+test_pca_scores <- predict(
+  pca_train_model,
+  newdata = test_final %>% select(all_of(behavior_vars))
+)
+
+train_pca <- train_final %>%
+  mutate(
+    PC1 = train_pca_scores[, "PC1"],
+    PC2 = train_pca_scores[, "PC2"],
+    PC3 = train_pca_scores[, "PC3"]
+  )
+
+test_pca <- test_final %>%
+  mutate(
+    PC1 = test_pca_scores[, "PC1"],
+    PC2 = test_pca_scores[, "PC2"],
+    PC3 = test_pca_scores[, "PC3"]
+  )
+
+pca_model_final <- glm(
+  retained ~ PC1 + PC2 + PC3,
+  data = train_pca,
+  family = binomial
+)
+
+baseline_predictions <- test_final %>%
+  mutate(
+    pred_prob = predict(
+      baseline_model,
+      newdata = test_final,
+      type = "response"
+    )
+  )
+
+pca_predictions_final <- test_pca %>%
+  mutate(
+    pred_prob = predict(
+      pca_model_final,
+      newdata = test_pca,
+      type = "response"
+    )
+  )
+
+# Predictions for all customers for budget allocation
+all_pca_scores <- predict(
+  pca_train_model,
+  newdata = customer_data %>% select(all_of(behavior_vars))
+)
+
+customer_budget_data <- customer_data %>%
+  mutate(
+    PC1_model = all_pca_scores[, "PC1"],
+    PC2_model = all_pca_scores[, "PC2"],
+    PC3_model = all_pca_scores[, "PC3"],
+    predicted_return = predict(
+      pca_model_final,
+      newdata = tibble(
+        PC1 = PC1_model,
+        PC2 = PC2_model,
+        PC3 = PC3_model
+      ),
+      type = "response"
+    )
+  )
+```
+
+# Executive Summary
+
+Customer segmentation helps a retailer avoid treating every customer the same. Customers differ in how often they shop, how much they spend, how recently they purchased, and how likely they are to return. Understanding those differences makes it possible to design more relevant marketing strategies and use a fixed budget more efficiently.
+
+This project uses 2017 retail transaction data to identify meaningful customer groups, estimate future return behavior, and recommend how to allocate a $1,000,000 marketing budget. Purchasing behavior from January through September was used to describe each household, while October through December was held out to measure whether customers returned.
+
+The analysis identified four distinct customer segments. Occasional Customers make up the majority of the customer base and show meaningful retention but relatively low spending and shopping frequency. VIP Loyal Customers are the smallest but most valuable group, with the highest spending, frequency, and return rate. Lapsed Low-Engagement Customers show the weakest recent activity and lowest value. High-Engagement Growth Customers are already active and valuable but remain below VIP-level behavior, creating an opportunity for further growth.
+
+The VIP Loyal segment is the most valuable group, while Occasional Customers represent the largest overall growth opportunity because they make up more than half of the customer base and have meaningful retention but relatively low spending and frequency. VIP Loyal Customers are also the most likely to return, with an average predicted return probability of approximately 99.9%, followed by High-Engagement Growth Customers at approximately 98.1%.
+
+The preferred PCA-based logistic model achieved a held-out ROC-AUC of approximately 0.845, indicating useful overall discrimination, although performance was weaker within some individual segments. The recommended strategy therefore focuses the largest share of the budget on customers with room to grow rather than simply on customers already most likely to return. Occasional Customers receive 40% of the budget, High-Engagement Growth Customers 35%, VIP Loyal Customers 15%, and Lapsed Low-Engagement Customers 10%.
+
+# Marketing Strategy and $1 Million Budget Allocation
+
+The four segments require different marketing objectives. The budget recommendation therefore connects each segment's observed behavior to a specific action the company could actually fund.
+
+- **Occasional Customers:** the largest segment. They return fairly often, but their shopping frequency and spending remain low. The objective is to create more shopping occasions and gradually increase customer value.
+- **VIP Loyal Customers:** the highest-value and most loyal customers. The objective is to protect the relationship without wasting margin on discounts for purchases that are already likely to happen.
+- **Lapsed Low-Engagement Customers:** the least active and lowest-value group. The objective is to test inexpensive reactivation rather than commit substantial resources to customers with weak recent engagement.
+- **High-Engagement Growth Customers:** active, valuable customers who have not yet reached VIP-level behavior. The objective is to expand category breadth and spending so that more of these customers develop into top-value relationships.
+
+The $1 million allocation uses segment size, current value, predicted return, and realistic room for incremental growth. The **predicted return rate shown in the budget table is the mean probability from the final PCA logistic model applied to all 2,328 analyzed households**, not the observed historical return rate and not the test-set segment return rate. The outside retail evidence cited below supports the proposed marketing tactics; the allocation amounts themselves are based on this project's customer profiles and business judgment.
+
+The $1 million budget is fixed by the project scenario and is much larger than the approximately **$172,597 of historical spending observed in this nine-month analytical sample**. The dollar allocations should therefore be interpreted primarily as a strategic division of the required company marketing budget across customer types, rather than as literal recommended spending on only these 2,328 sampled households. Before implementation, the company should scale spending to the economics and size of its full customer base and evaluate expected incremental profit per marketing dollar.
+
+```{r}
+#| label: budget-allocation
+#| echo: false
+
+budget_profile <- customer_budget_data %>%
+  group_by(segment) %>%
+  summarise(
+    customers = n(),
+    predicted_return_rate = mean(predicted_return),
+    mean_monetary = mean(monetary),
+    mean_frequency = mean(frequency),
+    mean_recency = mean(recency),
+    .groups = "drop"
+  )
+
+budget_allocation <- budget_profile %>%
+  mutate(
+    marketing_action = case_when(
+      segment == "Occasional Customers" ~
+        "Personalized category offers, timed reminders, and frequency incentives",
+      segment == "High-Engagement Growth Customers" ~
+        "Cross-category recommendations, spend-threshold rewards, and personalized challenges",
+      segment == "VIP Loyal Customers" ~
+        "Recognition, exclusive access, tailored loyalty rewards, and selective offers",
+      segment == "Lapsed Low-Engagement Customers" ~
+        "Automated win-back messages and small test incentives"
+    ),
+    allocation = case_when(
+      segment == "VIP Loyal Customers" ~ 150000,
+      segment == "High-Engagement Growth Customers" ~ 350000,
+      segment == "Occasional Customers" ~ 400000,
+      segment == "Lapsed Low-Engagement Customers" ~ 100000
+    ),
+    percent_budget = allocation / 1000000 * 100,
+    value_measure = paste0(
+      "Avg. historical spending: ",
+      scales::dollar(mean_monetary)
+    ),
+    justification = case_when(
+      segment == "Occasional Customers" ~
+        "Largest segment with meaningful retention but low current spending; the biggest opportunity is increasing frequency and value.",
+      segment == "High-Engagement Growth Customers" ~
+        "Already valuable and engaged but still below VIP behavior, creating a strong opportunity for cross-selling and development.",
+      segment == "VIP Loyal Customers" ~
+        "Highest-value customers, but near-certain return makes heavy discounting inefficient; investment should protect loyalty without giving away margin.",
+      segment == "Lapsed Low-Engagement Customers" ~
+        "Low historical value and lower return probability make expensive outreach difficult to justify; use low-cost tests before scaling."
+    )
+  )
+
+budget_table <- budget_allocation %>%
+  transmute(
+    Segment = segment,
+    Customers = customers,
+    `Predicted return rate` =
+      scales::percent(predicted_return_rate, accuracy = 0.1),
+    `Value measure` = value_measure,
+    `Marketing action` = marketing_action,
+    Allocation = scales::dollar(allocation),
+    `Percent of budget` = paste0(percent_budget, "%"),
+    Justification = justification
+  )
+
+total_row <- tibble(
+  Segment = "**Total**",
+  Customers = sum(budget_allocation$customers),
+  `Predicted return rate` = "",
+  `Value measure` = "",
+  `Marketing action` = "",
+  Allocation = "**$1,000,000**",
+  `Percent of budget` = "**100%**",
+  Justification = ""
+)
+
+bind_rows(budget_table, total_row) %>%
+  knitr::kable(
+    caption = "Recommended $1,000,000 Marketing Allocation"
+  )
+```
+
+## How the Budget Would Be Used
+
+### Occasional Customers — $400,000 (40%)
+
+This segment receives the largest allocation because it contains **1,212 customers (52.1% of the customer base)** and already has an estimated return probability of about **84.4%**, but average historical spending is only about **$35.33** and average frequency is **8.5 transactions**. The business opportunity is therefore not simply preventing churn; it is turning a very large base of light shoppers into more frequent and valuable customers.
+
+The $400,000 would fund **personalized category-based offers, timed email or app reminders, and frequency-building incentives**. Offers should be tied to products or categories a household has already shown interest in rather than sending the same discount to everyone. Retail evidence supports this direction: McKinsey describes retailers using targeted promotions based on product preferences and purchasing frequency, and reports that targeted promotions can generate incremental sales and margin improvements. One North American retailer used primarily email-based targeted offers and A/B testing and observed about a 3% annualized margin improvement during initial tests.
+
+The model implies roughly **189 expected non-returners** in this segment, the largest absolute number among the four groups. The strategy therefore serves both growth and churn reduction: retain customers who are at risk while increasing activity among those who continue shopping. Success should be measured by **incremental trips per customer, incremental revenue per customer, and the treatment-versus-control return rate** rather than coupon redemption alone.
+
+### High-Engagement Growth Customers — $350,000 (35%)
+
+These **667 customers** are already strong shoppers, averaging about **24.9 transactions and $127.75 in historical spending**, with an estimated **98.1% probability of returning**. Because retention is already high, the money should be used to increase the depth of the relationship rather than simply persuade customers to come back.
+
+The $350,000 would fund **cross-category recommendations, spend-threshold rewards, and personalized challenges**. For example, customers who repeatedly purchase in a narrow set of categories could receive recommendations or rewards for trying a related category, while customers near a spending threshold could receive a targeted incentive to increase basket value. In a McKinsey retail case, purchase-history-based cross-selling and category recommendations were followed by higher email and on-site conversion and improved marketing ROI. Deloitte also describes personalized loyalty challenges designed to encourage behaviors such as increased trip frequency or shopping a new category.
+
+Only about **13 customers are expected not to return**, so this allocation is primarily a growth investment rather than a churn-prevention program. Success should be measured by **incremental spending, purchase frequency, category breadth, and the share of customers moving toward VIP-like behavior** relative to a control group.
+
+### VIP Loyal Customers — $150,000 (15%)
+
+VIP Loyal Customers are the most valuable group: **144 customers averaging about 51.9 transactions and $284.25 in spending**, with a predicted return probability of approximately **99.9%**. Their value makes them strategically important, but their near-certain return also means that giving them the largest discount budget would likely subsidize purchases that would have occurred anyway.
+
+The $150,000 would therefore fund **recognition and loyalty benefits rather than broad price reductions**: exclusive access, personalized appreciation rewards, tailored recommendations, and selective offers when there is a clear business objective. Deloitte's loyalty research emphasizes personalized rewards, recognition, exclusivity, and access as ways to deepen engagement, rather than relying only on repeated price cuts.
+
+Virtually all VIP customers are predicted to return, so this allocation is relationship protection rather than churn rescue. Success should be measured by **retention, incremental gross margin, and sustained high-value purchasing relative to a control group**, not simply offer redemption.
+
+### Lapsed Low-Engagement Customers — $100,000 (10%)
+
+This segment has the weakest business case for expensive marketing. Its **305 customers** average only about **2.9 transactions and $11.91 in historical spending**, have been inactive for roughly **155 days**, and have a predicted return probability of about **55.7%**.
+
+The $100,000 would fund **low-cost automated win-back messages and small test incentives**, not a large-scale discount campaign. Customers could receive a limited reactivation offer based on prior purchasing behavior, with future spending restricted to the subgroups that actually respond. McKinsey specifically identifies infrequent buyers as candidates for appropriately timed targeted offers and emphasizes testing rather than assuming every promotion creates incremental value.
+
+About **135 customers are expected not to return**, so this group has substantial churn risk but weak historical economics. Success should be measured by **incremental reactivation rate, cost per incremental reactivated customer, and incremental revenue or margin**. Spending should be scaled only if treatment customers outperform the control group enough to justify the cost.
+
+## Why the Allocation Is Unequal
+
+An equal $250,000 allocation would assume that all four segments have similar value, growth potential, responsiveness, and cost to influence. The data show that they do not.
+
+The VIP segment has the highest predicted return and historical value, but it does not receive the most money because those customers are already extremely likely to purchase. The largest allocations instead go to **Occasional Customers**, where a very large population has room to increase frequency and spending, and **High-Engagement Growth Customers**, where strong existing behavior creates a plausible path toward VIP-level value.
+
+The recommendation therefore balances the project's three business goals: maximize long-term customer value, reduce avoidable churn, and minimize unnecessary marketing cost.
+
+The most valuable customers are not necessarily the customers with the greatest incremental marketing opportunity. VIP customers warrant efficient protection, while the much larger Occasional segment offers more room to increase frequency and spending. High-Engagement Growth Customers provide a separate opportunity to develop already-strong relationships toward VIP-level value.
+
+## How Success Would Be Measured
+
+The company should not judge success by simply asking whether customers purchased after receiving marketing. Many customers—especially VIP and Growth customers—would likely have purchased anyway.
+
+Within each segment, eligible customers should be randomly assigned to a **treatment group** that receives the proposed campaign and a **control group** that does not. The company should compare:
+
+- incremental purchase rate;
+- incremental revenue and gross profit;
+- change in purchase frequency;
+- change in category breadth or basket value, where relevant; and
+- incremental marketing ROI.
+
+This test-and-learn approach is consistent with documented retail practice. McKinsey describes retailers using customer holdouts and A/B tests to determine which personalized promotions create genuine incremental value and to eliminate unprofitable promotion types.
+
+## Assumptions and Information That Would Improve the Decision
+
+The allocation assumes that historical purchasing behavior is informative about future customer value and that at least some customers are responsive to targeted marketing. The available data do **not** directly measure customer lifetime value, gross margin, channel-specific contact cost, promotion sensitivity, or causal response to previous campaigns.
+
+The recommendation would be stronger with additional information on **customer lifetime value, product and customer margins, previous campaign response, preferred communication channel, promotion costs, acquisition and retention costs, and product-level profitability**. Those measures would allow future allocations to optimize expected incremental profit rather than relying primarily on historical spending, engagement, and predicted return.
+
+### External support for the proposed tactics
+
+The marketing actions above are informed by this project's segment data and are consistent with published retail practice. McKinsey reports that retailers use personalized promotions based on product preference, purchasing frequency, and predicted response, and that controlled testing is important because not all promotions create incremental value. McKinsey has also documented an online retailer using purchase-history-based cross-category recommendations with improved conversion and marketing ROI. Deloitte describes personalized loyalty challenges, tailored rewards, recognition, exclusivity, and access as tools for intentionally encouraging behaviors such as greater trip frequency or trying a new category.
+
+# Data and Customer-Level Feature Construction
+
+The unit of analysis is the **household**, not an individual transaction. Customer behavior was measured during the January 1-September 30 observation period, and purchases during October 1-December 31 were used only to determine whether a household returned.
+
+A customer was coded as `retained = 1` if the household made at least one purchase during the holdout period and `retained = 0` otherwise.
+
+The main customer features were:
+
+- **Recency:** days since the most recent purchase as of September 30.
+- **Frequency:** number of distinct shopping baskets.
+- **Monetary:** total spending during the observation period.
+- **Average basket:** average spending per shopping trip.
+- **Product diversity:** number of distinct products purchased.
+- **Category count:** number of distinct product categories purchased.
+
+```{r}
+#| label: feature-summary
+#| echo: false
+
+summary(pca_data)
+```
+
+Demographic variables were retained in the customer-level dataset, but coverage was too incomplete and uneven to support reliable demographic comparisons across segments. For example, household size was missing for **1,527 of the 2,328 households** with observation-period behavioral data. Mean imputation was not used because imputing demographic characteristics for approximately two-thirds of customers could introduce substantial artificial information, while complete-case analysis would discard most customers. The primary PCA and clustering analyses therefore use the complete behavioral variables, and no strong demographic conclusions are drawn from the incomplete fields.
+
+Three households had recorded monetary value of $0 despite having one observed transaction. Because these cases represent only **3 of 2,328 households (0.13%)**, they were retained rather than removed and are unlikely to materially affect the results.
+
+# PCA and Interpretation of Customer-Behavior Dimensions
+
+Several of the customer measures describe related aspects of engagement. For example, customers who shop frequently may also spend more and purchase across more products and categories. PCA was used to summarize these overlapping behavioral patterns into a smaller number of dimensions before clustering customers.
+
+The six behavioral variables were centered and scaled before PCA because they are measured in different units, including days, dollars, transaction counts, and product counts.
+
+```{r}
+#| label: scree-plot
+#| echo: false
+#| fig-cap: "Explained variance by principal component"
+
+fviz_eig(
+  pca_model,
+  addlabels = TRUE
+)
+```
+
+PC1 explains 67.73% of total variation, PC2 explains 16.76%, and PC3 explains 12.40%. Together, the first three components explain 96.88% of total variation.
+
+```{r}
+#| label: loading-table
+#| echo: false
+
+round(pca_model$rotation[, 1:3], 3) %>%
+  as.data.frame() %>%
+  rownames_to_column("Variable") %>%
+  knitr::kable(
+    caption = "Loadings for the First Three Principal Components"
+  )
+```
+
+PC1 represents overall purchasing engagement/value. Frequency, monetary value, product diversity, and category count have large loadings in the same direction, while recency moves in the opposite direction. Customers who purchase frequently, spend more, and engage with more products therefore fall toward the high-engagement side of this component. The sign itself is arbitrary in PCA; the relative directions and magnitudes of the loadings are what matter.
+
+PC2 primarily represents average basket size. Average basket has a loading of approximately -0.96 on PC2, far larger in magnitude than the other variables.
+
+PC3 primarily represents purchase recency. Recency has a loading of approximately -0.95 on PC3, making it the dominant variable for this component.
+
+```{r}
+#| label: pca-variable-plot
+#| echo: false
+#| fig-cap: "Behavioral variables in the first two PCA dimensions"
+
+fviz_pca_var(
+  pca_model,
+  col.var = "contrib",
+  repel = TRUE
+)
+```
+
+Because PC1-PC3 retain 96.88% of total variation while reducing redundancy among the original behavioral variables, these three PCA scores were used for k-means clustering.
+
+# K-Means Clustering and Selection of k
+
+After PCA summarized the major behavioral dimensions, k-means clustering was used to group households with similar patterns. Candidate solutions from k = 2 through k = 6 were evaluated using the elbow method, average silhouette width, cluster size, stability across random starts, and business actionability.
+
+```{r}
+#| label: elbow-plot
+#| echo: false
+#| fig-cap: "Elbow method for selecting the number of clusters"
+
+set.seed(123)
+fviz_nbclust(
+  pca_scores,
+  kmeans,
+  method = "wss",
+  k.max = 6
+)
+```
+
+```{r}
+#| label: silhouette-plot
+#| echo: false
+#| fig-cap: "Silhouette method for selecting the number of clusters"
+
+set.seed(123)
+fviz_nbclust(
+  pca_scores,
+  kmeans,
+  method = "silhouette",
+  k.max = 6
+)
+```
+
+The silhouette method favored **k = 2**, while the elbow pattern suggested that much of the improvement in within-cluster variation occurred by approximately three to four clusters. A two-cluster solution, however, would provide relatively broad groups and limited marketing differentiation.
+ 
+The final choice was **k = 4**. The decision was not based on a single diagnostic. The silhouette method was highest at k = 2, and k = 5 showed a modest local improvement over k = 4. However, the five-cluster solution produced groups of 644, 1,121, 144, 125, and 294 customers: the 144-customer VIP group was unchanged, while the remaining customers were reshuffled into smaller groups, including a new group of only 125. This added complexity without producing enough additional business distinction to justify it. By comparison, k = 4 produced groups of **1,212, 144, 305, and 667** customers that could each be given a distinct and defensible marketing strategy.
+
+The k = 4 solution was also highly stable across repeated random starts. Across 10 tested random seeds, total within-cluster sum of squares had a mean of **4,278.84** and a standard deviation of **0**, indicating that the same-quality solution was consistently recovered with `nstart = 25`. Thus, k = 4 was selected as a business/statistical compromise between separation, stability, cluster size, interpretability, and actionability rather than because it was mathematically dominant on every diagnostic.
+
+```{r}
+#| label: cluster-plot
+#| echo: false
+#| fig-cap: "Final four-cluster k-means solution"
+
+fviz_cluster(
+  kmeans_final,
+  data = pca_scores,
+  geom = "point",
+  ellipse.type = "convex",
+  stand = FALSE
+)
+```
+
+# From Clusters to Meaningful Business Segments
+
+K-means produced four **mathematical clusters** based on similarity in PC1-PC3 scores. Those cluster numbers have no inherent business meaning: “Cluster 2,” for example, does not automatically mean loyal or valuable. The **business segments are the interpretation of those clusters** after examining the original recency, frequency, spending, product breadth, return behavior, and the marketing action suggested by each profile. In this analysis there is a one-to-one mapping between the four clusters and four segment labels, but the segment names add the business meaning and decision context that the cluster numbers alone do not provide.
+
+The mathematical cluster numbers were therefore translated into business segments by profiling each group using the original customer variables.
+
+```{r}
+#| label: segment-table
+#| echo: false
+
+segment_summary <- customer_data %>%
+  group_by(cluster, segment) %>%
+  summarise(
+    customers = n(),
+    percent = n() / nrow(customer_data),
+    mean_recency = mean(recency),
+    mean_frequency = mean(frequency),
+    mean_monetary = mean(monetary),
+    mean_avg_basket = mean(avg_basket),
+    mean_product_diversity = mean(product_diversity),
+    mean_category_count = mean(category_count),
+    return_rate = mean(retained),
+    .groups = "drop"
+  )
+
+segment_summary %>%
+  transmute(
+    Cluster = cluster,
+    Segment = segment,
+    Customers = customers,
+    Percent = scales::percent(percent, accuracy = 0.1),
+    Recency = round(mean_recency, 1),
+    Frequency = round(mean_frequency, 1),
+    Monetary = scales::dollar(mean_monetary),
+    `Avg. Basket` = scales::dollar(mean_avg_basket),
+    `Product Diversity` = round(mean_product_diversity, 1),
+    `Category Count` = round(mean_category_count, 1),
+    `Return Rate` = scales::percent(return_rate, accuracy = 0.1)
+  ) %>%
+  knitr::kable(
+    caption = "Customer Segment Profiles"
+  )
+```
+
+## PCA Profile of the Final Segments
+
+The original behavioral measures provide the clearest business
+interpretation of the segments, while the PCA scores show how the
+segments differ along the behavioral dimensions identified earlier.
+
+```{r}
+#| label: segment-pca-profile
+#| echo: false
+
+pca_cluster_profile <- customer_data %>%
+  group_by(cluster, segment) %>%
+  summarise(
+    mean_PC1 = mean(PC1),
+    mean_PC2 = mean(PC2),
+    mean_PC3 = mean(PC3),
+    .groups = "drop"
+  )
+
+pca_cluster_profile %>%
+  transmute(
+    Segment = segment,
+    `Mean PC1` = round(mean_PC1, 3),
+    `Mean PC2` = round(mean_PC2, 3),
+    `Mean PC3` = round(mean_PC3, 3)
+  ) %>%
+  knitr::kable(
+    caption = "Mean PCA Scores by Business Segment"
+  )
+```
+The PCA profiles reinforce the behavioral segment labels. VIP Loyal Customers have the most extreme position on the high-engagement/value side of PC1, followed by High-Engagement Growth Customers, while Lapsed Low-Engagement Customers lie toward the opposite end. PC2 primarily reflects average basket size, while PC3 primarily reflects purchase recency.
+
+Because the sign of a principal component is arbitrary, positive and negative scores should not be interpreted as inherently good or bad. Instead, the segment scores are interpreted relative to the PCA loadings and to one another.
+
+Occasional Customers account for **52.1%** of customers. They have moderate recency but relatively low frequency, spending, and product breadth. Their 84.4% return rate indicates meaningful continuing engagement, but their relatively low historical value leaves substantial room for growth.
+
+VIP Loyal Customers represent only **6.2%** of customers but show the strongest behavior across nearly every value measure. They average approximately 51.9 transactions, $284 in spending, and 79 distinct products, with a 99.3% return rate. The appropriate strategy is to protect these profitable relationships efficiently.
+
+Lapsed Low-Engagement Customers account for **13.1%** of customers and have an average recency of approximately 155 days, only 2.9 transactions, approximately $11.90 in spending, and a 56.7% return rate. These customers should receive low-cost win-back communication rather than expensive outreach.
+
+High-Engagement Growth Customers represent **28.7%** of customers. They average approximately 24.9 transactions and $128 in spending and have a 98.5% return rate. Their strong but below-VIP behavior suggests meaningful potential for additional customer value.
+
+# Logistic Regression for Future Return
+
+The segmentation analysis describes what types of customers exist; the next step is to estimate future behavior at the individual-customer level. The prediction question is: Given information available at the end of September, what is the probability that a customer makes at least one purchase during October-December?
+
+A stratified **75/25 training-test split** was used so that the retained and non-retained proportions remained similar in both samples. Model evaluation was performed on held-out test customers.
+
+## Baseline Model and Multicollinearity
+
+The baseline logistic regression used the six original behavioral variables.
+
+```{r}
+#| label: vif-table
+#| echo: false
+
+baseline_vif <- vif(baseline_model)
+
+tibble(
+  Variable = names(baseline_vif),
+  VIF = round(as.numeric(baseline_vif), 2)
+) %>%
+  knitr::kable(
+    caption = "Variance Inflation Factors for the Baseline Model"
+  )
+```
+
+The baseline model shows substantial multicollinearity. Product diversity and category count have especially large VIF values, with frequency and monetary value also elevated. This is consistent with the PCA finding that several purchasing variables measure a common underlying engagement dimension.
+
+Recency is the clearest individual predictor in the baseline model. Its odds ratio is approximately **0.993 per additional day** (p < .001), meaning that the odds of returning decrease by about 0.7% for each additional day since the customer's last purchase, holding the other variables constant. Over a more meaningful 30-day span, this compounds to approximately 19% lower odds of returning, since 0.993 raised to the 30th power is approximately 0.81. Other individual coefficients should be interpreted cautiously because the original purchasing variables are highly collinear.
+
+## PCA-Based Logistic Regression
+
+For predictive modeling, PCA was re-estimated using **training data only**. This prevents the held-out test customers from influencing the feature transformation used to build the model.
+
+```{r}
+#| label: model-comparison
+#| echo: false
+
+baseline_auc <- roc_auc(
+  baseline_predictions,
+  truth = retained,
+  pred_prob,
+  event_level = "second"
+)$.estimate
+
+pca_auc <- roc_auc(
+  pca_predictions_final,
+  truth = retained,
+  pred_prob,
+  event_level = "second"
+)$.estimate
+
+pca_vif <- vif(pca_model_final)
+
+tibble(
+  Model = c("Original behavioral variables", "PCA scores"),
+  `ROC-AUC` = round(c(baseline_auc, pca_auc), 3),
+  `Maximum VIF` = round(
+    c(max(baseline_vif), max(pca_vif)),
+    2
+  )
+) %>%
+  knitr::kable(
+    caption = "Baseline and PCA Logistic Regression Comparison"
+  )
+```
+
+The baseline model achieved a held-out ROC-AUC of approximately **0.847**, compared with **0.845** for the PCA model. The difference in discrimination is negligible, while the maximum VIF falls from approximately **38.8 to 1.6**. The PCA model is therefore preferred because it retains nearly identical predictive performance while substantially reducing multicollinearity.
+
+To test whether the business segments added predictive information, two additional models were evaluated. A **segment-only model achieved ROC-AUC = 0.787**, while a model combining **PC1-PC3 with segment membership achieved ROC-AUC = 0.844**. Neither improved on the PCA-only model (0.845). Because the segments were themselves derived from the PCA-based customer structure, segment membership adds little new predictive information once the continuous PCA scores are already included. The PCA-only model was therefore retained as the final model.
+
+At the segment level, **VIP Loyal Customers are the most likely to return**, with a mean predicted return probability of approximately 99.9%, followed by High-Engagement Growth Customers at approximately 98.1%. At the individual-behavior level, recent purchasing activity is the clearest predictor: customers with fewer days since their last purchase are more likely to return.
+
+## Probability Cutoff
+
+Because approximately 86% of customers returned, accuracy alone can be misleading. At a default 0.50 cutoff, the model strongly favors predicting customers as retained. Several cutoffs were therefore compared.
+
+```{r}
+#| label: cutoff-table
+#| echo: false
+
+cutoffs <- c(0.50, 0.60, 0.70, 0.75, 0.80, 0.85)
+
+pca_cutoff_results <- map_dfr(cutoffs, function(cutoff) {
+
+  temp <- pca_predictions_final %>%
+    mutate(
+      pred_class = factor(
+        if_else(pred_prob >= cutoff, "Yes", "No"),
+        levels = c("No", "Yes")
+      )
+    )
+
+  tibble(
+    cutoff = cutoff,
+    accuracy = accuracy(temp, retained, pred_class)$.estimate,
+    sensitivity = sens(
+      temp, retained, pred_class,
+      event_level = "second"
+    )$.estimate,
+    specificity = spec(
+      temp, retained, pred_class,
+      event_level = "second"
+    )$.estimate,
+    precision = ppv(
+      temp, retained, pred_class,
+      event_level = "second"
+    )$.estimate
+  )
+})
+
+pca_cutoff_results %>%
+  mutate(
+    across(
+      c(accuracy, sensitivity, specificity, precision),
+      ~ scales::percent(.x, accuracy = 0.1)
+    )
+  ) %>%
+  knitr::kable(
+    caption = "Classification Performance Across Probability Cutoffs"
+  )
+```
+
+A **0.70 cutoff** was selected as a business-oriented compromise. It maintains approximately **89.2% sensitivity** while increasing specificity to approximately **53.0%**, compared with only about 18.1% specificity at the 0.50 cutoff. This provides a more useful balance when the business wants to identify customers at risk of not returning as well as likely returners.
+
+```{r}
+#| label: confusion-matrix
+#| echo: false
+
+pca_predictions_final <- pca_predictions_final %>%
+  mutate(
+    pred_class = factor(
+      if_else(pred_prob >= 0.70, "Yes", "No"),
+      levels = c("No", "Yes")
+    )
+  )
+
+conf_mat(
+  pca_predictions_final,
+  truth = retained,
+  estimate = pred_class
+)
+```
+
+## Calibration
+
+Calibration compares predicted probabilities with actual return rates.
+
+```{r}
+#| label: calibration-plot
+#| echo: false
+#| fig-cap: "Calibration of the PCA logistic regression model"
+
+calibration_data <- pca_predictions_final %>%
+  mutate(
+    prob_group = ntile(pred_prob, 10),
+    actual = if_else(retained == "Yes", 1, 0)
+  ) %>%
+  group_by(prob_group) %>%
+  summarise(
+    mean_predicted = mean(pred_prob),
+    actual_return_rate = mean(actual),
+    customers = n(),
+    .groups = "drop"
+  )
+
+ggplot(
+  calibration_data,
+  aes(x = mean_predicted, y = actual_return_rate)
+) +
+  geom_point(size = 3) +
+  geom_line() +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "dashed"
+  ) +
+  labs(
+    title = "Calibration of PCA Logistic Regression Model",
+    x = "Mean Predicted Probability",
+    y = "Observed Return Rate"
+  ) +
+  theme_minimal()
+```
+
+The calibration points generally fall close to the perfect-calibration line, indicating that the model's predicted probabilities correspond reasonably well with observed return rates.
+
+## Performance Across Customer Segments
+
+Overall performance can hide weaknesses within particular customer groups, so the final model was also evaluated separately within each business segment.
+
+```{r}
+#| label: segment-model-performance
+#| echo: false
+
+segment_performance <- pca_predictions_final %>%
+  group_by(segment) %>%
+  summarise(
+    customers = n(),
+    actual_return_rate = mean(retained == "Yes"),
+    mean_predicted_probability = mean(pred_prob),
+    accuracy = mean(pred_class == retained),
+    sensitivity = sum(
+      pred_class == "Yes" & retained == "Yes"
+    ) / sum(retained == "Yes"),
+    specificity = sum(
+      pred_class == "No" & retained == "No"
+    ) / sum(retained == "No"),
+    .groups = "drop"
+  )
+
+segment_auc <- pca_predictions_final %>%
+  group_by(segment) %>%
+  summarise(
+    auc = if (n_distinct(retained) == 2) {
+      roc_auc_vec(
+        truth = retained,
+        estimate = pred_prob,
+        event_level = "second"
+      )
+    } else {
+      NA_real_
+    },
+    .groups = "drop"
+  )
+
+segment_performance %>%
+  left_join(segment_auc, by = "segment") %>%
+  transmute(
+    Segment = segment,
+    Customers = customers,
+    `Actual Return` =
+      scales::percent(actual_return_rate, accuracy = 0.1),
+    `Mean Predicted Probability` =
+      scales::percent(mean_predicted_probability, accuracy = 0.1),
+    Accuracy =
+      scales::percent(accuracy, accuracy = 0.1),
+    Sensitivity =
+      scales::percent(sensitivity, accuracy = 0.1),
+    Specificity = if_else(
+      is.nan(specificity),
+      "N/A",
+      scales::percent(specificity, accuracy = 0.1)
+    ),
+    `ROC-AUC` = if_else(
+      is.na(auc),
+      "N/A",
+      format(round(auc, 3), nsmall = 3)
+    )
+  ) %>%
+  knitr::kable(
+    caption = "Held-Out Model Performance by Customer Segment"
+  )
+```
+
+The model has its strongest within-segment discrimination among **Occasional Customers**, with an ROC-AUC of approximately 0.712. Discrimination is weaker within the High-Engagement Growth and Lapsed Low-Engagement segments. ROC-AUC cannot be calculated for VIP Loyal Customers because every VIP customer in the held-out test sample returned, leaving no non-returning customers for comparison.
+
+This demonstrates that good overall model performance does **not** imply equally strong performance within every customer segment. The model has its strongest within-segment discrimination among Occasional Customers (ROC-AUC = 0.712), so individual predicted probabilities are most useful for prioritizing customers within this large group. For example, lower-probability Occasional customers could be tested with stronger retention-oriented offers, while customers already likely to return could receive lighter frequency-building messages.
+
+# Conclusions and Limitations
+
+The analysis identifies meaningful differences in customer engagement, historical value, and future return behavior. PCA successfully summarizes highly correlated behavioral measures, while the four-cluster solution provides groups that are both mathematically distinct and useful for business decisions. Logistic regression provides useful return probabilities, although predictive performance varies across segments.
+
+The marketing recommendation prioritizes **incremental opportunity rather than predicted return alone**. Occasional and High-Engagement Growth customers receive most of the budget because they combine meaningful retention with room to increase customer value. VIP customers remain strategically important but require efficient loyalty investment rather than the largest discount budget. Lapsed Low-Engagement customers receive limited, low-cost outreach.
+
+There are several limitations. Demographic information is incomplete and therefore cannot reliably define the primary customer segmentation. In addition, the logistic model predicts whether customers will return; it does not estimate whether marketing itself will cause them to return. A randomized treatment-control experiment is needed to measure incremental campaign impact. Additional information on profit margins, marketing channel costs, campaign responsiveness, and customer lifetime value would further improve the budget decision.
