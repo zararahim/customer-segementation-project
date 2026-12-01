@@ -14,6 +14,16 @@ The project uses:
 - Logistic regression to predict future customer return
 - Segment profiles and predicted probabilities to develop a marketing budget recommendation
 
+## Where to Start
+
+For the complete analysis, [`report_proj3.qmd`](report_proj3.qmd) contains the source code, methodology, statistical analysis, visualizations, and conclusions.
+
+The rendered version of the full report is available here:
+
+[Read the full Customer Segmentation, Retention Modeling, and Marketing Allocation Report](https://zararahim.github.io/YOUR-REPOSITORY-NAME/report_proj3.html)
+
+The complete analysis code is also available in [`analysis.R`](analysis.R).
+
 ## Key Findings
 
 The analysis identified four customer segments:
