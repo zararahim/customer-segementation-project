@@ -69,7 +69,7 @@ Project3/
 - `report_proj3.html` — rendered final report
 - `report-style.css` — styling for the HTML report
 - `README.md` — project overview and reproduction instructions
-- `AI_ASSISTANCE.md` — examples of AI prompting, reprompting, and verification used during the project
+- `AI_prompts.md` — examples of AI prompting, reprompting, and verification used during the project
 - `Project3.Rproj` — RStudio project file
 
 ## Reproducing the Analysis
@@ -97,6 +97,6 @@ The datasets are loaded directly from the `completejourney` package, so no exter
 
 Git was used for version control throughout the project. The repository keeps the analysis code, Quarto source, rendered report, styling, and documentation together so that the project can be reproduced from a single repository.
 
-The main analysis is contained in `analysis.R`, while `report_proj3.qmd` uses the results of the analysis to produce the final `report_proj3.html`. Supporting documentation is provided in `README.md` and `AI_ASSISTANCE.md`.
+The main analysis is contained in `analysis.R`, while `report_proj3.qmd` uses the results of the analysis to produce the final `report_proj3.html`. Supporting documentation is provided in `README.md` and `AI_prompts.md`.
 
 Changes to the analysis and report were tracked through Git commits as the project developed.
