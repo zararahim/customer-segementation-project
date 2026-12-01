@@ -18,10 +18,9 @@ The project uses:
 
 For the complete analysis, [`report_proj3.qmd`](report_proj3.qmd) contains the source code, methodology, statistical analysis, visualizations, and conclusions.
 
-The rendered version of the full report is available here:
+The rendered version of the final report is available in [`report_proj3.html`](report_proj3.html).
 
-[Read the full Customer Segmentation, Retention Modeling, and Marketing Allocation Report](https://zararahim.github.io/customer-segmentation-project/report_proj3.html)
-
+The complete analysis code is available in [`analysis.R`](analysis.R).
 
 The complete analysis code is also available in [`analysis.R`](analysis.R).
 
